@@ -2,11 +2,15 @@ package monitoring
 
 import (
 	"fmt"
+	"log"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/shirou/gopsutil/v4/disk"
 )
+
+var diskUsageFunc = disk.Usage
 
 // apfsContainerRe 匹配 macOS APFS 卷的设备节点，取出所属容器，
 // 例如 /dev/disk3s3 -> /dev/disk3，/dev/disk3s1s1（系统卷快照）-> /dev/disk3
@@ -36,29 +40,61 @@ type DiskInfo struct {
 	Used  uint64 `json:"used"`
 }
 
+func parseIncludeMountpoints(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ";")
+	mounts := make([]string, 0, len(parts))
+	for _, part := range parts {
+		mountpoint := strings.TrimSpace(part)
+		if mountpoint != "" {
+			mounts = append(mounts, mountpoint)
+		}
+	}
+	return mounts
+}
+
 func Disk() DiskInfo {
 	diskinfo := DiskInfo{}
-	// 获取所有分区，使用 true 避免物理磁盘被 gopsutil 错误排除
-	usage, err := disk.Partitions(true)
-	if err != nil {
-		diskinfo.Total = 0
-		diskinfo.Used = 0
-	} else {
-		// 如果指定了自定义挂载点，只统计指定的挂载点
-		if flags.IncludeMountpoints != "" {
-			includeMounts := strings.Split(flags.IncludeMountpoints, ";")
-			for _, mountpoint := range includeMounts {
-				mountpoint = strings.TrimSpace(mountpoint)
-				if mountpoint != "" {
-					u, err := disk.Usage(mountpoint)
-					if err != nil {
-						continue
-					} else {
-						diskinfo.Total += u.Total
-						diskinfo.Used += u.Used
-					}
+	mountpoints := parseIncludeMountpoints(flags.IncludeMountpoints)
+	hasZfsPools := hasZfsPoolsConfig(flags.ZfsPools)
+
+	// 如果指定了自定义挂载点和/或 ZFS 存储池，直接按指定口径统计
+	if len(mountpoints) > 0 || hasZfsPools {
+		for _, mountpoint := range mountpoints {
+			u, err := diskUsageFunc(mountpoint)
+			if err != nil {
+				continue
+			}
+			total, used := u.Total, u.Used
+			// btrfs 子卷设了 qgroup 配额时，用配额（statfs 返回的是整个存储池）
+			if limit, qused, ok := BtrfsQuotaFor(mountpoint); ok {
+				total, used = QuotaOrStatfs(total, used, limit, qused)
+			}
+			diskinfo.Total += total
+			diskinfo.Used += used
+		}
+		if hasZfsPools {
+			zfsInfo, warnMsg, err := zfsPoolDiskUsage(flags.ZfsPools)
+			if err != nil {
+				logZfsWarning(fmt.Sprintf("Failed to query ZFS pools: %v", err))
+			} else {
+				diskinfo.Total += zfsInfo.Total
+				diskinfo.Used += zfsInfo.Used
+				if warnMsg != "" {
+					logZfsWarning(warnMsg)
+				} else {
+					clearZfsWarning()
 				}
 			}
+		}
+	} else {
+		// 获取所有分区，使用 true 避免物理磁盘被 gopsutil 错误排除
+		usage, err := disk.Partitions(true)
+		if err != nil {
+			diskinfo.Total = 0
+			diskinfo.Used = 0
 		} else {
 			// 使用默认逻辑，排除临时文件系统和网络驱动器
 			deviceMap := make(map[string]*disk.UsageStat)
@@ -68,6 +104,13 @@ func Disk() DiskInfo {
 					u, err := disk.Usage(part.Mountpoint)
 					if err != nil {
 						continue
+					}
+					// btrfs 子卷设了 qgroup 配额时，用配额（statfs 返回的是整个存储池）
+					if strings.ToLower(part.Fstype) == "btrfs" {
+						if limit, qused, ok := BtrfsQuotaFor(part.Mountpoint); ok {
+							total, used := QuotaOrStatfs(u.Total, u.Used, limit, qused)
+							u = &disk.UsageStat{Path: u.Path, Fstype: u.Fstype, Total: total, Used: used}
+						}
 					}
 
 					deviceID := diskDeviceKey(part)
@@ -89,6 +132,10 @@ func Disk() DiskInfo {
 				diskinfo.Used += u.Used
 			}
 		}
+	}
+	// 配额模式：--disk-total 指定总量，已用量改为扫描文件占用（用于 btrfs 配额、容器存储等 statfs 不准的环境）
+	if flags.DiskTotal != "" {
+		diskinfo = applyDiskTotal(diskinfo, flags.DiskTotal)
 	}
 	return diskinfo
 }
@@ -182,40 +229,83 @@ func isPhysicalDisk(part disk.PartitionStat) bool {
 	return true
 }
 
+// defaultDiskPartitions 返回默认模式下被监控的分区：同一物理设备只保留路径最短的根挂载点。
+// 结果按挂载点排序，保证输出稳定。
+func defaultDiskPartitions() ([]disk.PartitionStat, error) {
+	usage, err := disk.Partitions(true)
+	if err != nil {
+		return nil, err
+	}
+
+	deviceMap := make(map[string]disk.PartitionStat)
+	for _, part := range usage {
+		if isPhysicalDisk(part) {
+			deviceID := diskDeviceKey(part)
+
+			if existing, ok := deviceMap[deviceID]; ok {
+				// 优先保留路径更短的挂载点 (e.g., /volume1 优于 /volume1/@appdata/...)
+				if len(part.Mountpoint) < len(existing.Mountpoint) {
+					deviceMap[deviceID] = part
+				}
+			} else {
+				deviceMap[deviceID] = part
+			}
+		}
+	}
+
+	parts := make([]disk.PartitionStat, 0, len(deviceMap))
+	for _, part := range deviceMap {
+		parts = append(parts, part)
+	}
+	sort.Slice(parts, func(i, j int) bool { return parts[i].Mountpoint < parts[j].Mountpoint })
+	return parts, nil
+}
+
+// DiskMountpoints 返回当前被监控的挂载点路径（不含文件系统类型）。
+func DiskMountpoints() ([]string, error) {
+	if mountpoints := parseIncludeMountpoints(flags.IncludeMountpoints); len(mountpoints) > 0 {
+		return mountpoints, nil
+	}
+	if hasZfsPoolsConfig(flags.ZfsPools) {
+		return nil, nil
+	}
+	parts, err := defaultDiskPartitions()
+	if err != nil {
+		return nil, err
+	}
+	mounts := make([]string, 0, len(parts))
+	for _, part := range parts {
+		mounts = append(mounts, part.Mountpoint)
+	}
+	return mounts, nil
+}
+
 func DiskList() ([]string, error) {
 	diskList := []string{}
-	if flags.IncludeMountpoints != "" {
-		includeMounts := strings.Split(flags.IncludeMountpoints, ";")
-		for _, mountpoint := range includeMounts {
-			mountpoint = strings.TrimSpace(mountpoint)
-			if mountpoint != "" {
-				diskList = append(diskList, mountpoint)
+	mountpoints := parseIncludeMountpoints(flags.IncludeMountpoints)
+	hasZfsPools := hasZfsPoolsConfig(flags.ZfsPools)
+
+	if len(mountpoints) > 0 || hasZfsPools {
+		diskList = append(diskList, mountpoints...)
+		if hasZfsPools {
+			pools, err := ZfsPoolList()
+			if err != nil {
+				return diskList, err
+			}
+			matched, missing := selectZfsPools(flags.ZfsPools, pools)
+			for _, pool := range matched {
+				diskList = append(diskList, fmt.Sprintf("%s (zfs pool)", pool.Name))
+			}
+			if len(missing) > 0 {
+				log.Printf("WARNING: ZFS pool(s) not found or unavailable: %s", strings.Join(missing, ", "))
 			}
 		}
 	} else {
-		usage, err := disk.Partitions(true)
+		parts, err := defaultDiskPartitions()
 		if err != nil {
 			return nil, err
 		}
-
-		// 同一物理设备只保留路径最短的根挂载点
-		deviceMap := make(map[string]disk.PartitionStat)
-		for _, part := range usage {
-			if isPhysicalDisk(part) {
-				deviceID := diskDeviceKey(part)
-
-				if existing, ok := deviceMap[deviceID]; ok {
-					// 优先保留路径更短的挂载点 (e.g., /volume1 优于 /volume1/@appdata/...)
-					if len(part.Mountpoint) < len(existing.Mountpoint) {
-						deviceMap[deviceID] = part
-					}
-				} else {
-					deviceMap[deviceID] = part
-				}
-			}
-		}
-
-		for _, part := range deviceMap {
+		for _, part := range parts {
 			diskList = append(diskList, fmt.Sprintf("%s (%s)", part.Mountpoint, part.Fstype))
 		}
 	}
