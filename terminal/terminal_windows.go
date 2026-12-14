@@ -13,7 +13,7 @@ import (
 	"github.com/UserExistsError/conpty"
 )
 
-func newTerminalImpl() (*terminalImpl, error) {
+func newTerminalImpl(opts StartOptions) (*terminalImpl, error) {
 	// 查找 shell
 	shell, err := exec.LookPath("powershell.exe")
 	if err != nil || shell == "" {
@@ -29,8 +29,18 @@ func newTerminalImpl() (*terminalImpl, error) {
 		workingDir = filepath.Dir(executable)
 	}
 
-	// 启动 ConPTY
-	tty, err := conpty.Start(shell, conpty.ConPtyWorkDir(workingDir))
+	launch := prepareShellIntegration(shell, os.Environ(), opts.ShellIntegration)
+	commandLine := launch.cmdline
+	cmdline := launch.cmdline
+	shellIntegration := launch.enabled
+
+	// 启动 ConPTY；若注入参数启动失败则回退到普通 Shell
+	tty, err := conpty.Start(commandLine, conpty.ConPtyWorkDir(workingDir))
+	if err != nil && shellIntegration {
+		cmdline = shell
+		shellIntegration = false
+		tty, err = conpty.Start(shell, conpty.ConPtyWorkDir(workingDir))
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to start conpty: %v", err)
 	}
@@ -39,16 +49,27 @@ func newTerminalImpl() (*terminalImpl, error) {
 	tty.Resize(80, 24)
 
 	return &terminalImpl{
-		shell:      shell,
-		workingDir: workingDir,
+		shell:            shell,
+		cmdline:          cmdline,
+		workingDir:       workingDir,
+		shellIntegration: shellIntegration,
 		term: &windowsTerminal{
-			tty: tty,
+			tty:              tty,
+			shell:            shell,
+			cmdline:          cmdline,
+			workingDir:       workingDir,
+			shellIntegration: shellIntegration,
 		},
 	}, nil
 }
 
 type windowsTerminal struct {
 	tty *conpty.ConPty
+
+	shell            string
+	cmdline          string
+	workingDir       string
+	shellIntegration bool
 
 	mu     sync.Mutex
 	closed bool

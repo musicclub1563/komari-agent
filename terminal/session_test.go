@@ -497,7 +497,7 @@ func TestDetachKeepsSessionAndOldConnectionCannotKillNewOne(t *testing.T) {
 		t.Fatal("detached session must be kept for reattachment")
 	}
 
-	reattached, firstConnection, err := acquireSession("reattach", newClient, true)
+	reattached, firstConnection, err := acquireSession("reattach", newClient, StartOptions{}, true)
 	if err != nil {
 		t.Fatalf("acquireSession: %v", err)
 	}
