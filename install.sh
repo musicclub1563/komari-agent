@@ -102,56 +102,6 @@ show_banner() {
     `--' '--'   `-----' `--'   `--' `--' `--'`--' '--' `--'
 ASCII_ART
     printf '%b' "$NC"
-    show_sponsor
-}
-
-# 赞助商横幅：KFCHOST 字符矩阵中用颜色拼出大字（awk 实现，兼容 POSIX sh）。
-SPONSOR_URL='https://kfchost.com/center/routeflex?aff=AFF113234NWFB'
-show_sponsor() {
-    awk -v color="$COLOR_ENABLED" 'BEGIN {
-        word = "KFCHOST"; cols = 59; pad = 2; rows = 7
-        f["K"] = "##...##|##..##.|##.##..|####...|##.##..|##..##.|##...##"
-        f["F"] = "#######|##.....|##.....|######.|##.....|##.....|##....."
-        f["C"] = ".######|##.....|##.....|##.....|##.....|##.....|.######"
-        f["H"] = "##...##|##...##|##...##|#######|##...##|##...##|##...##"
-        f["O"] = ".#####.|##...##|##...##|##...##|##...##|##...##|.#####."
-        f["S"] = ".######|##.....|##.....|.#####.|.....##|.....##|######."
-        f["T"] = "#######|..###..|..###..|..###..|..###..|..###..|..###.."
-        for (r = 1; r <= rows; r++) {
-            mask = sprintf("%" pad "s", ""); gsub(/ /, "0", mask)
-            for (i = 1; i <= length(word); i++) {
-                split(f[substr(word, i, 1)], g, "|")
-                seg = g[r]
-                gsub(/#/, (i <= 3 ? "1" : "2"), seg)
-                gsub(/\./, "0", seg)
-                mask = mask seg "0"
-            }
-            while (length(mask) < cols) mask = mask "0"
-            line = ""
-            for (c = 1; c <= cols; c++) {
-                ch = substr(word, ((r - 1) * cols + c - 1) % length(word) + 1, 1)
-                if (color == 1) {
-                    m = substr(mask, c, 1)
-                    if (m == "1") esc = "\033[1;93m"
-                    else if (m == "2") esc = "\033[1;97m"
-                    else esc = "\033[0;32m"
-                    line = line esc ch
-                } else {
-                    line = line ch
-                }
-            }
-            printf "%s%s\n", line, (color == 1 ? "\033[0m" : "")
-        }
-    }'
-    if [ "$COLOR_ENABLED" -eq 1 ]; then
-        printf '%b%s%b\n' '\033[1;94m' 'KFCHost 超低价日本 VPS $0.99/月 · 日本 VPS 性价比 No.1' "$NC"
-        printf '%b%s%b\n' '\033[1;96m' '含硬盘和 IP · 2TB 大流量 · 回国线路自由切' "$NC"
-        printf '%b\033[4m%s%b\n' '\033[1;97m' "$SPONSOR_URL" "$NC"
-    else
-        printf '%s\n%s\n%s\n' 'KFCHost 超低价日本 VPS $0.99/月 · 日本 VPS 性价比 No.1' \
-            '含硬盘和 IP · 2TB 大流量 · 回国线路自由切' "$SPONSOR_URL"
-    fi
-    printf '\n'
 }
 
 # $EUID 是 bash 专有变量, ash/dash 下未定义, 补 POSIX 回退
